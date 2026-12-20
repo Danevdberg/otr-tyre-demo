@@ -1,4 +1,4 @@
 :HL["/otr-tyre-demo/_next/static/chunks/04ejssdnl45ow.css","style"]
 2:[["children",{"s":"__PAGE__","h":160}]]
 1:[["children",{"s":"/_not-found","h":96,"c":"$Q2"}]]
-0:{"b":"cqlpZRFaoj_8pphNFSv5w","t":{"t":{"s":"","h":80,"c":"$Q1"}}}
+0:{"b":"MinhASu7ceEK9Z8ZaiiY5","t":{"t":{"s":"","h":80,"c":"$Q1"}}}
