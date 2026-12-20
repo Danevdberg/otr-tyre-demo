@@ -1,0 +1,44 @@
+{
+  "name": "OTR Tyre Manager",
+  "short_name": "Tyres",
+  "description": "Offline-first tyre and rim management for mining and quarry fleets.",
+  "start_url": "/otr-tyre-demo/",
+  "scope": "/otr-tyre-demo/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f9fafb",
+  "theme_color": "#111827",
+  "icons": [
+    {
+      "src": "/otr-tyre-demo/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/otr-tyre-demo/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "/otr-tyre-demo/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/otr-tyre-demo/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Fleet queue",
+      "url": "/otr-tyre-demo/fitter/"
+    },
+    {
+      "name": "Today's exceptions",
+      "url": "/otr-tyre-demo/manager/"
+    }
+  ]
+}
