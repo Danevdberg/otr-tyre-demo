@@ -3423,6 +3423,222 @@ end;
 $$;
 
 ;
+-- 20261220000010_action_items.sql
+-- =============================================================================
+-- OTR Tyre & Rim Platform — Migration 0010: manual action items
+--   * fitters report a problem from the field (offline queue, optional photo)
+--   * supervisors / managers add actions in the office, with a due date
+--   * both appear on the Action List until someone marks them done
+-- Writes only through the functions below (RLS allows tenant reads only).
+-- Idempotent: safe to run more than once.
+-- =============================================================================
+
+create table if not exists public.action_items (
+  id            uuid primary key default gen_random_uuid(),
+  company_id    uuid not null default app.current_company_id() references public.companies (id),
+  site_id       uuid references public.sites (id),
+  vehicle_id    uuid references public.vehicles (id),
+  position_code text,
+  note          text not null check (length(trim(note)) between 1 and 1000),
+  urgency       text not null default 'amber' check (urgency in ('red', 'amber', 'info')),
+  due_date      date,
+  photo_url     text,
+  source        text not null default 'office' check (source in ('fitter', 'office')),
+  done_at       timestamptz,
+  done_by       uuid references public.profiles (id),
+  done_note     text,
+  created_by    uuid references public.profiles (id),
+  created_at    timestamptz not null default now(),
+  updated_at    timestamptz not null default now(),
+  deleted_at    timestamptz
+);
+
+create index if not exists action_items_open_idx on public.action_items (company_id, created_at desc)
+  where done_at is null and deleted_at is null;
+create index if not exists action_items_vehicle_idx on public.action_items (vehicle_id, created_at desc) where deleted_at is null;
+
+alter table public.action_items enable row level security;
+drop policy if exists tenant_read on public.action_items;
+create policy tenant_read on public.action_items for select to authenticated
+  using (company_id = (select app.current_company_id()) and (deleted_at is null or (select app.has_role('admin'))));
+grant select on public.action_items to authenticated;
+revoke all on public.action_items from anon;
+
+drop trigger if exists trg_action_items_updated_at on public.action_items;
+create trigger trg_action_items_updated_at before update on public.action_items
+  for each row execute function app.set_updated_at();
+drop trigger if exists trg_action_items_created_by on public.action_items;
+create trigger trg_action_items_created_by before insert or update on public.action_items
+  for each row execute function app.set_created_by();
+drop trigger if exists trg_action_items_audit on public.action_items;
+create trigger trg_action_items_audit after update on public.action_items
+  for each row execute function app.audit_row_change();
+drop trigger if exists trg_action_items_no_hard_delete on public.action_items;
+create trigger trg_action_items_no_hard_delete before delete on public.action_items
+  for each row execute function app.prevent_hard_delete();
+
+-- ---------------------------------------------------------------- write
+create or replace function app.insert_action(p jsonb, p_source text, p_id uuid default null)
+returns jsonb
+language plpgsql security definer
+set search_path = ''
+as $$
+declare
+  v_company uuid := app.current_company_id();
+  v public.vehicles;
+  v_site uuid := nullif(p ->> 'site_id', '')::uuid;
+  v_pos text := nullif(upper(trim(p ->> 'position_code')), '');
+  v_id uuid;
+begin
+  if v_company is null then
+    raise exception 'Not signed in to a company' using errcode = '42501';
+  end if;
+  if nullif(trim(p ->> 'note'), '') is null then
+    raise exception 'Describe the problem' using errcode = '22023';
+  end if;
+  if nullif(p ->> 'vehicle_id', '') is not null then
+    select * into v from public.vehicles
+     where id = (p ->> 'vehicle_id')::uuid and company_id = v_company and deleted_at is null;
+    if v.id is null then raise exception 'Machine not found' using errcode = 'P0002'; end if;
+    v_site := v.site_id;
+    if v_pos is not null and not app.vehicle_has_position(v.id, v_pos) then
+      raise exception 'Position % does not exist on %', v_pos, v.fleet_number using errcode = '22023';
+    end if;
+  elsif v_pos is not null then
+    raise exception 'Pick the machine for that position' using errcode = '22023';
+  end if;
+  if v_site is not null and not exists (select 1 from public.sites where id = v_site and company_id = v_company) then
+    raise exception 'Site not found' using errcode = 'P0002';
+  end if;
+
+  insert into public.action_items (id, company_id, site_id, vehicle_id, position_code, note, urgency, due_date, photo_url, source, created_by)
+  values (coalesce(p_id, gen_random_uuid()), v_company, v_site, v.id, v_pos, trim(p ->> 'note'),
+          coalesce(nullif(p ->> 'urgency', ''), 'amber'), nullif(p ->> 'due_date', '')::date,
+          nullif(p ->> 'photo_url', ''), p_source, auth.uid())
+  returning id into v_id;
+  return jsonb_build_object('action_id', v_id);
+end;
+$$;
+
+-- From the field (via sync_push, idempotent by client uuid). Any role.
+create or replace function app.apply_report(p_client_uuid uuid, p jsonb)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+begin
+  return app.insert_action(p, 'fitter', p_client_uuid);
+end;
+$$;
+
+-- From the office: supervisor and up.
+create or replace function public.add_action(p jsonb)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+begin
+  if not app.has_role('admin', 'manager', 'supervisor') then
+    raise exception 'Only a supervisor or manager can add actions' using errcode = '42501';
+  end if;
+  return app.insert_action(p, 'office');
+end;
+$$;
+
+-- Mark done (or re-open with p_done = false). Supervisor and up.
+create or replace function public.complete_action(p_id uuid, p_note text default null, p_done boolean default true)
+returns jsonb
+language plpgsql security definer
+set search_path = ''
+as $$
+declare r public.action_items;
+begin
+  if not app.has_role('admin', 'manager', 'supervisor') then
+    raise exception 'Only a supervisor or manager can close actions' using errcode = '42501';
+  end if;
+  update public.action_items
+     set done_at = case when p_done then now() end,
+         done_by = case when p_done then auth.uid() end,
+         done_note = case when p_done then nullif(trim(p_note), '') end
+   where id = p_id and company_id = app.current_company_id() and deleted_at is null
+  returning * into r;
+  if r.id is null then raise exception 'Action not found' using errcode = 'P0002'; end if;
+  return to_jsonb(r);
+end;
+$$;
+
+-- ---------------------------------------------------------------- read
+create or replace function public.list_actions(p_site_id uuid default null, p_open boolean default true, p_vehicle_id uuid default null)
+returns jsonb
+language sql stable
+set search_path = public
+as $$
+  select coalesce(jsonb_agg(to_jsonb(a) || jsonb_build_object(
+           'fleet_number', v.fleet_number,
+           'created_by_name', pc.full_name,
+           'done_by_name', pd.full_name)
+         order by a.done_at desc nulls first,
+                  case a.urgency when 'red' then 0 when 'amber' then 1 else 2 end,
+                  a.due_date nulls last, a.created_at desc), '[]'::jsonb)
+  from action_items a
+  left join vehicles v on v.id = a.vehicle_id
+  left join profiles pc on pc.id = a.created_by
+  left join profiles pd on pd.id = a.done_by
+  where a.deleted_at is null
+    and (p_open is null or (a.done_at is null) = p_open)
+    and (p_site_id is null or a.site_id = p_site_id or a.site_id is null)
+    and (p_vehicle_id is null or a.vehicle_id = p_vehicle_id)
+    and (coalesce(p_open, false) or a.done_at > now() - interval '400 days')
+$$;
+
+-- ---------------------------------------------------------------- sync_push: + 'report'
+create or replace function public.sync_push(p_kind text, p_client_uuid uuid, p_payload jsonb)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  v_prev jsonb;
+  v_result jsonb;
+begin
+  if app.current_company_id() is null then
+    raise exception 'Not signed in to a company' using errcode = '42501';
+  end if;
+  select result into v_prev from sync_mutations
+   where company_id = app.current_company_id() and client_uuid = p_client_uuid;
+  if found then
+    return coalesce(v_prev, '{}'::jsonb) || '{"duplicate": true}'::jsonb;
+  end if;
+
+  v_result := case p_kind
+    when 'inspection' then app.apply_inspection(p_client_uuid, p_payload)
+    when 'meter'      then app.apply_meter(p_payload)
+    when 'swap_tyre'  then app.apply_swap_tyre(p_payload)
+    when 'rotate'     then app.apply_rotate(p_payload)
+    when 'report'     then app.apply_report(p_client_uuid, p_payload)
+  end;
+  if v_result is null then
+    raise exception 'Unknown upload type %', p_kind using errcode = '22023';
+  end if;
+
+  insert into sync_mutations (client_uuid, kind, result) values (p_client_uuid, p_kind, v_result);
+  return v_result;
+end;
+$$;
+
+-- ---------------------------------------------------------------- grants
+do $$
+declare f text;
+begin
+  foreach f in array array[
+    'public.add_action(jsonb)', 'public.complete_action(uuid, text, boolean)',
+    'public.list_actions(uuid, boolean, uuid)', 'public.sync_push(text, uuid, jsonb)'] loop
+    execute format('revoke execute on function %s from public, anon', f);
+    execute format('grant execute on function %s to authenticated', f);
+  end loop;
+end $$;
+
+;
 -- =============================================================================
 -- OTR Tyre & Rim Platform — demo seed (local development only)
 --
