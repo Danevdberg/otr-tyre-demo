@@ -1521,6 +1521,8 @@ order by i.vehicle_id, r.position_code, i.inspected_at desc, r.created_at desc;
 
 -- Per-tyre money + usage rollup (CPK / CPH). Mirrors costPerUnit() in
 -- src/lib/calculations.ts — the DB tests check they agree.
+-- Dropped first: t.* changes shape when tyres gains a column (e.g. 0009 scrapped_at).
+drop view if exists public.v_tyre_summary;
 create or replace view public.v_tyre_summary with (security_invoker = true) as
 select t.*,
        c.total_cost, c.currency, c.currency_count,
@@ -2623,6 +2625,802 @@ end;
 $$;
 
 drop trigger if exists trg_meter_events_after_insert on public.meter_events;
+
+;
+-- 20261220000009_history_and_manual_entry.sql
+-- =============================================================================
+-- OTR Tyre & Rim Platform — Migration 0009: multi-year history + manual entry
+--   * back-dated entries: meter readings, inspections, fitments and purchases
+--     can be recorded for a past date (paper records / previous years)
+--   * office "fit tyre" / "remove tyre" with date and meter
+--   * tyres.scrapped_at so scrap counts per year are exact
+--   * server-side severity (mirrors src/lib/calculations.ts) for imported readings
+--   * year-on-year report, paged machine history
+--   * bulk import of history: meter readings, costs, fitments, readings
+-- Idempotent: safe to run more than once.
+-- =============================================================================
+
+-- ---------------------------------------------------------------- helpers
+-- Cumulative meter offset (resets/replacements) in force at a moment.
+create or replace function app.offset_at(p_vehicle_id uuid, p_at timestamptz)
+returns numeric
+language sql stable
+set search_path = ''
+as $$
+  select coalesce(sum(e.offset_applied), 0) from public.meter_events e
+  where e.vehicle_id = p_vehicle_id and e.deleted_at is null and e.recorded_at <= p_at
+$$;
+
+-- Lifetime meter at a moment: the machine's displayed reading (if given) plus
+-- the offset then, otherwise the last recorded reading at or before it.
+create or replace function app.lifetime_from(p_vehicle_id uuid, p_at timestamptz, p_display numeric)
+returns numeric
+language sql stable
+set search_path = ''
+as $$
+  select case when p_display is not null then p_display + app.offset_at(p_vehicle_id, p_at)
+              else app.lifetime_meter_at(p_vehicle_id, p_at) end
+$$;
+
+-- Severity, identical to evaluateReading() in src/lib/calculations.ts
+-- (tested against it in supabase/tests/history.test.ts).
+create or replace function app.evaluate_severity(
+  p_size text, p_inner numeric, p_center numeric, p_outer numeric,
+  p_pressure numeric, p_type text, p_damage text)
+returns text
+language plpgsql stable
+set search_path = ''
+as $$
+declare
+  t public.alert_thresholds;
+  v_min numeric := least(p_inner, p_center, p_outer);  -- least() ignores nulls
+  v_rank int := 1;
+  v_cold numeric;
+  v_dev numeric;
+begin
+  select * into t from public.alert_thresholds
+   where upper(tyre_size) = upper(p_size) and deleted_at is null
+     and company_id = app.current_company_id()
+   limit 1;
+  if t.id is not null then
+    if v_min is not null then
+      v_rank := greatest(v_rank, case when v_min <= t.min_tread_red then 3 when v_min <= t.min_tread_amber then 2 else 1 end);
+    end if;
+    if p_pressure is not null and t.target_pressure_cold > 0 then
+      v_cold := case when p_type = 'hot' then p_pressure / (1 + t.hot_pressure_allowance_pct / 100) else p_pressure end;
+      v_dev := abs((v_cold - t.target_pressure_cold) / t.target_pressure_cold * 100);
+      v_rank := greatest(v_rank, case when v_dev <= t.pressure_tolerance_pct + 1e-9 then 1
+                                      when v_dev <= t.pressure_tolerance_pct * 2 + 1e-9 then 2 else 3 end);
+    end if;
+  end if;
+  if p_damage in ('sidewall_cut', 'bead_damage', 'separation', 'worn_out') then v_rank := 3;
+  elsif p_damage is not null and p_damage <> '' then v_rank := greatest(v_rank, 2);
+  end if;
+  return case v_rank when 3 then 'red' when 2 then 'amber' else 'green' end;
+end;
+$$;
+
+-- ---------------------------------------------------------------- back-dated meter readings
+-- A reading dated before the machine's latest meter event is history: it must
+-- fit between its neighbours and does not move the machine's current meter.
+create or replace function app.meter_event_before_insert()
+returns trigger
+language plpgsql security definer
+set search_path = ''
+as $$
+declare
+  v_current numeric;
+  v_last    timestamptz;
+  v_prev    numeric;
+  v_next    public.meter_events;
+  v_upper   numeric;
+begin
+  select current_meter into v_current
+  from public.vehicles where id = new.vehicle_id
+  for update;
+
+  if v_current is null then
+    raise exception 'Vehicle % not found', new.vehicle_id using errcode = '23503';
+  end if;
+
+  new.recorded_by := coalesce(new.recorded_by, auth.uid());
+  new.recorded_at := coalesce(new.recorded_at, now());
+
+  select max(recorded_at) into v_last
+  from public.meter_events where vehicle_id = new.vehicle_id and deleted_at is null;
+
+  if v_last is not null and new.recorded_at < v_last then
+    if new.event_type <> 'reading' then
+      raise exception 'A meter reset or replacement must be the latest meter event (it is dated before %)', v_last::date
+        using errcode = '22023';
+    end if;
+    select e.new_meter into v_prev from public.meter_events e
+     where e.vehicle_id = new.vehicle_id and e.deleted_at is null and e.recorded_at <= new.recorded_at
+     order by e.recorded_at desc, e.created_at desc limit 1;
+    select * into v_next from public.meter_events e
+     where e.vehicle_id = new.vehicle_id and e.deleted_at is null and e.recorded_at > new.recorded_at
+     order by e.recorded_at, e.created_at limit 1;
+    -- After a reset the next event's old_meter is the last value on the old meter.
+    v_upper := case when v_next.event_type = 'reading' then v_next.new_meter else v_next.old_meter end;
+    if new.new_meter < coalesce(v_prev, 0) or new.new_meter > v_upper then
+      raise exception 'A reading of % on % does not fit between the readings before (%) and after (%) that date',
+        new.new_meter, new.recorded_at::date, coalesce(v_prev::text, 'none'), v_upper using errcode = '22023';
+    end if;
+    new.old_meter := coalesce(v_prev, new.new_meter);
+    new.offset_applied := 0;
+    return new;  -- history only: the machine's current meter is unchanged
+  end if;
+
+  if new.event_type = 'reading' then
+    new.old_meter := v_current;
+    if new.new_meter < v_current then
+      raise exception 'Meter reading % is lower than the current reading %. If the meter was reset or replaced, record a reset/replacement event.',
+        new.new_meter, v_current using errcode = '22023';
+    end if;
+    new.offset_applied := 0;
+  else
+    new.old_meter := coalesce(new.old_meter, v_current);
+    if new.old_meter < v_current then
+      raise exception 'Final reading on the old meter (%) cannot be lower than the last recorded reading (%)',
+        new.old_meter, v_current using errcode = '22023';
+    end if;
+    new.offset_applied := new.old_meter - new.new_meter;
+  end if;
+
+  update public.vehicles
+     set current_meter = new.new_meter,
+         meter_offset  = meter_offset + new.offset_applied
+   where id = new.vehicle_id;
+  return new;
+end;
+$$;
+
+-- ---------------------------------------------------------------- date-aware readings
+-- The expected tyre is the one fitted at the inspection's date, not today.
+create or replace function app.reading_before_write()
+returns trigger
+language plpgsql security definer
+set search_path = ''
+as $$
+declare
+  v_vehicle  uuid;
+  v_at       timestamptz;
+  v_expected uuid;
+begin
+  select vehicle_id, inspected_at into v_vehicle, v_at from public.inspections where id = new.inspection_id;
+  if not app.vehicle_has_position(v_vehicle, new.position_code) then
+    raise exception 'Position % does not exist on this vehicle''s axle layout', new.position_code using errcode = '22023';
+  end if;
+
+  select f.tyre_id into v_expected
+  from public.fitment_history f
+  where f.vehicle_id = v_vehicle and f.position_code = new.position_code and f.deleted_at is null
+    and f.mounted_at <= v_at and (f.removed_at is null or f.removed_at > v_at)
+  order by f.mounted_at desc
+  limit 1;
+
+  new.tyre_id := coalesce(new.tyre_id, v_expected);
+  new.different_tyre_mounted := v_expected is not null and new.tyre_id is distinct from v_expected;
+  return new;
+end;
+$$;
+
+-- ---------------------------------------------------------------- scrapped_at
+alter table public.tyres add column if not exists scrapped_at timestamptz;
+
+update public.tyres t
+   set scrapped_at = coalesce(
+         (select max(f.removed_at) from public.fitment_history f
+           where f.tyre_id = t.id and f.removal_action = 'scrap' and f.deleted_at is null),
+         t.updated_at)
+ where t.status = 'scrapped' and t.scrapped_at is null;
+
+create or replace function app.tyre_scrapped_at()
+returns trigger
+language plpgsql
+as $$
+begin
+  if new.status = 'scrapped' and old.status is distinct from 'scrapped' then
+    new.scrapped_at := coalesce(nullif(current_setting('app.scrapped_at', true), '')::timestamptz, now());
+  elsif new.status <> 'scrapped' then
+    new.scrapped_at := null;
+  end if;
+  return new;
+end;
+$$;
+drop trigger if exists trg_tyres_scrapped_at on public.tyres;
+create trigger trg_tyres_scrapped_at before update of status on public.tyres
+  for each row execute function app.tyre_scrapped_at();
+
+-- Fitment closure passes its own (possibly back-dated) removal date through.
+create or replace function app.fitment_sync_status()
+returns trigger
+language plpgsql security definer
+set search_path = ''
+as $$
+declare
+  v_site uuid;
+begin
+  if new.deleted_at is not null then
+    return new;
+  end if;
+
+  if tg_op = 'INSERT' and new.removed_at is null then
+    select site_id into v_site from public.vehicles where id = new.vehicle_id;
+    update public.tyres set status = 'mounted', site_id = v_site where id = new.tyre_id;
+    if new.rim_id is not null then
+      update public.rims set status = 'mounted', site_id = v_site where id = new.rim_id;
+    end if;
+
+  elsif new.removed_at is not null and (tg_op = 'INSERT' or old.removed_at is null) then
+    if new.removal_action <> 'rotate_swap' then
+      perform set_config('app.scrapped_at', new.removed_at::text, true);
+      update public.tyres
+         set status = case new.removal_action
+                        when 'pull_to_stock' then 'stock'
+                        when 'repair'        then 'repair'
+                        when 'retread'       then 'retread'
+                        when 'scrap'         then 'scrapped'
+                      end,
+             scrap_reason = case when new.removal_action = 'scrap'
+                                 then coalesce(new.removal_reason, 'Not specified') else scrap_reason end
+       where id = new.tyre_id
+         and not exists (select 1 from public.fitment_history f
+                         where f.tyre_id = new.tyre_id and f.id <> new.id
+                           and f.removed_at is null and f.deleted_at is null)
+         -- a back-filled closure older than the tyre's later history doesn't change today's status
+         and not exists (select 1 from public.fitment_history f
+                         where f.tyre_id = new.tyre_id and f.id <> new.id
+                           and f.mounted_at > new.removed_at and f.deleted_at is null);
+      perform set_config('app.scrapped_at', '', true);
+      if new.rim_id is not null then
+        update public.rims set status = 'stock'
+         where id = new.rim_id and status = 'mounted'
+           and not exists (select 1 from public.fitment_history f
+                           where f.rim_id = new.rim_id and f.id <> new.id
+                             and f.removed_at is null and f.deleted_at is null);
+      end if;
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+-- ---------------------------------------------------------------- purchase date
+create or replace function app.tyre_after_insert()
+returns trigger
+language plpgsql security definer
+set search_path = ''
+as $$
+begin
+  if new.purchase_cost is not null then
+    insert into public.tyre_costs (company_id, tyre_id, cost_type, amount, currency, incurred_at, notes, created_by)
+    select new.company_id, new.id, 'purchase', new.purchase_cost, c.currency,
+           coalesce(nullif(current_setting('app.purchased_at', true), '')::timestamptz, new.created_at),
+           'Auto-recorded from purchase_cost on receiving', new.created_by
+    from public.companies c where c.id = new.company_id;
+  end if;
+  return new;
+end;
+$$;
+
+create or replace function public.save_tyre(p jsonb)
+returns jsonb language plpgsql set search_path = public as $$
+declare v tyres;
+begin
+  if p ? 'id' and p ->> 'id' is not null then
+    update tyres set serial_no = upper(p ->> 'serial_no'), brand = p ->> 'brand', pattern = nullif(p ->> 'pattern', ''),
+           size = p ->> 'size', compound = nullif(p ->> 'compound', ''),
+           original_tread_mm = (p ->> 'original_tread_mm')::numeric, site_id = (p ->> 'site_id')::uuid
+     where id = (p ->> 'id')::uuid returning * into v;
+  else
+    if (p ->> 'purchased_at')::date > current_date then
+      raise exception 'The purchase date cannot be in the future' using errcode = '22023';
+    end if;
+    perform set_config('app.purchased_at', coalesce((p ->> 'purchased_at')::date::text || ' 12:00', ''), true);
+    insert into tyres (serial_no, brand, pattern, size, compound, purchase_cost, original_tread_mm, site_id,
+                       retread_count, casing_life)
+    values (upper(p ->> 'serial_no'), p ->> 'brand', nullif(p ->> 'pattern', ''), p ->> 'size', nullif(p ->> 'compound', ''),
+            (p ->> 'purchase_cost')::numeric, (p ->> 'original_tread_mm')::numeric, (p ->> 'site_id')::uuid,
+            coalesce((p ->> 'retread_count')::int, 0),
+            case when coalesce((p ->> 'retread_count')::int, 0) = 0 then 'new' else 'retread_' || (p ->> 'retread_count')::int end)
+    returning * into v;
+    perform set_config('app.purchased_at', '', true);
+  end if;
+  if v.id is null then raise exception 'Not allowed' using errcode = '42501'; end if;
+  return to_jsonb(v);
+end;
+$$;
+
+-- ---------------------------------------------------------------- office fit / remove
+create or replace function app.office_vehicle(p_vehicle_id uuid)
+returns public.vehicles
+language plpgsql stable security definer
+set search_path = ''
+as $$
+declare v public.vehicles;
+begin
+  if not app.has_role('admin', 'manager', 'supervisor') then
+    raise exception 'Only a supervisor or manager can change fitments from the office' using errcode = '42501';
+  end if;
+  select * into v from public.vehicles
+   where id = p_vehicle_id and company_id = app.current_company_id() and deleted_at is null;
+  if v.id is null then
+    raise exception 'Machine not found' using errcode = 'P0002';
+  end if;
+  return v;
+end;
+$$;
+
+-- Fit a tyre (and optionally a rim) to an EMPTY position, on any date.
+create or replace function public.fit_tyre(p jsonb)
+returns jsonb
+language plpgsql security definer
+set search_path = ''
+as $$
+declare
+  v      public.vehicles := app.office_vehicle((p ->> 'vehicle_id')::uuid);
+  v_pos  text := p ->> 'position_code';
+  v_at   timestamptz := coalesce((p ->> 'at')::timestamptz, now());
+  v_tyre public.tyres;
+  v_rim  public.rims;
+  v_life numeric;
+  v_id   uuid;
+  v_busy text;
+begin
+  if v_at > now() + interval '1 hour' then
+    raise exception 'The fitting date cannot be in the future' using errcode = '22023';
+  end if;
+  if not app.vehicle_has_position(v.id, v_pos) then
+    raise exception 'Position % does not exist on %', v_pos, v.fleet_number using errcode = '22023';
+  end if;
+  select * into v_tyre from public.tyres
+   where id = (p ->> 'tyre_id')::uuid and company_id = v.company_id and deleted_at is null;
+  if v_tyre.id is null then raise exception 'Tyre not found' using errcode = 'P0002'; end if;
+
+  select ve.fleet_number || ' ' || f.position_code into v_busy
+    from public.fitment_history f join public.vehicles ve on ve.id = f.vehicle_id
+   where f.tyre_id = v_tyre.id and f.removed_at is null and f.deleted_at is null;
+  if v_busy is not null then
+    raise exception 'Tyre % is fitted on %. Remove it there first.', v_tyre.serial_no, v_busy using errcode = '22023';
+  end if;
+  if exists (select 1 from public.fitment_history where vehicle_id = v.id and position_code = v_pos
+               and removed_at is null and deleted_at is null) then
+    raise exception 'Position % already has a tyre. Remove it first, or use a swap.', v_pos using errcode = '22023';
+  end if;
+  if exists (select 1 from public.fitment_history where deleted_at is null and removed_at > v_at
+               and ((vehicle_id = v.id and position_code = v_pos) or tyre_id = v_tyre.id)) then
+    raise exception 'That date overlaps existing history for this position or tyre. Pick a later date.' using errcode = '22023';
+  end if;
+
+  if nullif(p ->> 'rim_id', '') is not null then
+    select * into v_rim from public.rims
+     where id = (p ->> 'rim_id')::uuid and company_id = v.company_id and deleted_at is null;
+    if v_rim.id is null then raise exception 'Rim not found' using errcode = 'P0002'; end if;
+    if v_rim.status in ('quarantine', 'scrapped') then
+      raise exception 'Rim % is %: it cannot be fitted', v_rim.serial_no, v_rim.status using errcode = '22023';
+    end if;
+    if exists (select 1 from public.fitment_history where rim_id = v_rim.id and removed_at is null and deleted_at is null) then
+      raise exception 'Rim % is already on a machine', v_rim.serial_no using errcode = '22023';
+    end if;
+  end if;
+
+  v_life := app.lifetime_from(v.id, v_at, (p ->> 'meter')::numeric);
+  if v_life is null then
+    raise exception 'Enter the machine''s meter reading on that date' using errcode = '22023';
+  end if;
+
+  insert into public.fitment_history (company_id, vehicle_id, position_code, tyre_id, rim_id, mounted_at, mounted_meter, action_type, created_by)
+  values (v.company_id, v.id, v_pos, v_tyre.id, v_rim.id, v_at, v_life, 'fit', auth.uid())
+  returning id into v_id;
+  return jsonb_build_object('fitment_id', v_id);
+end;
+$$;
+
+-- Take a tyre off (no replacement), on any date after it was fitted.
+create or replace function public.remove_tyre(p jsonb)
+returns jsonb
+language plpgsql security definer
+set search_path = ''
+as $$
+declare
+  v      public.vehicles := app.office_vehicle((p ->> 'vehicle_id')::uuid);
+  v_at   timestamptz := coalesce((p ->> 'at')::timestamptz, now());
+  v_act  text := p ->> 'removal_action';
+  f      public.fitment_history;
+  v_life numeric;
+begin
+  if v_act not in ('pull_to_stock', 'repair', 'retread', 'scrap') then
+    raise exception 'Choose what happens to the tyre' using errcode = '22023';
+  end if;
+  if v_act = 'scrap' and nullif(trim(p ->> 'removal_reason'), '') is null then
+    raise exception 'Give a scrap reason' using errcode = '22023';
+  end if;
+  if v_at > now() + interval '1 hour' then
+    raise exception 'The removal date cannot be in the future' using errcode = '22023';
+  end if;
+  select * into f from public.fitment_history
+   where vehicle_id = v.id and position_code = p ->> 'position_code' and removed_at is null and deleted_at is null
+   for update;
+  if f.id is null then raise exception 'No tyre is fitted at %', p ->> 'position_code' using errcode = 'P0002'; end if;
+  if v_at < f.mounted_at then
+    raise exception 'The removal date is before the tyre was fitted (%)', f.mounted_at::date using errcode = '22023';
+  end if;
+  v_life := coalesce(app.lifetime_from(v.id, v_at, (p ->> 'meter')::numeric), f.mounted_meter);
+  if v_life < f.mounted_meter then
+    raise exception 'The meter at removal (%) is lower than when the tyre was fitted (%)', v_life, f.mounted_meter using errcode = '22023';
+  end if;
+  update public.fitment_history
+     set removed_at = v_at, removed_meter = v_life, removal_action = v_act,
+         removal_reason = nullif(trim(p ->> 'removal_reason'), '')
+   where id = f.id;
+  return jsonb_build_object('fitment_id', f.id);
+end;
+$$;
+
+-- ---------------------------------------------------------------- paged machine history
+create or replace function public.vehicle_history(p_vehicle_id uuid, p_before timestamptz default null, p_limit int default 25)
+returns jsonb
+language sql stable
+set search_path = public
+as $$
+  select jsonb_build_object(
+    'inspections', coalesce((
+      select jsonb_agg(x.j order by x.inspected_at desc) from (
+        select i.inspected_at, to_jsonb(i) || jsonb_build_object(
+                 'fitter', p.full_name,
+                 'readings', coalesce((select jsonb_agg(to_jsonb(r) order by r.position_code)
+                                       from inspection_readings r where r.inspection_id = i.id and r.deleted_at is null), '[]'::jsonb)) as j
+        from inspections i left join profiles p on p.id = i.fitter_id
+        where i.vehicle_id = p_vehicle_id and i.deleted_at is null
+          and (p_before is null or i.inspected_at < p_before)
+        order by i.inspected_at desc limit least(p_limit, 200)) x), '[]'::jsonb),
+    'meter_events', coalesce((
+      select jsonb_agg(to_jsonb(e) order by e.recorded_at desc) from (
+        select * from meter_events where vehicle_id = p_vehicle_id and deleted_at is null
+          and (p_before is null or recorded_at < p_before)
+        order by recorded_at desc limit least(p_limit, 200)) e), '[]'::jsonb),
+    'fitments', coalesce((
+      select jsonb_agg(to_jsonb(f) || jsonb_build_object('serial_no', t.serial_no, 'brand', t.brand, 'size', t.size)
+                       order by f.mounted_at desc)
+      from fitment_history f join tyres t on t.id = f.tyre_id
+      where f.vehicle_id = p_vehicle_id and f.deleted_at is null), '[]'::jsonb)
+  )
+$$;
+
+-- Lifetime meter at a moment, spread evenly between the readings either side
+-- (readings are sparse: a gap across New Year is split between the years).
+create or replace function app.lifetime_meter_interp(p_vehicle_id uuid, p_at timestamptz)
+returns numeric
+language sql stable
+set search_path = ''
+as $$
+  with ev as (
+    select e.recorded_at, e.created_at,
+           e.new_meter + sum(e.offset_applied) over (order by e.recorded_at, e.created_at) as life
+    from public.meter_events e
+    where e.vehicle_id = p_vehicle_id and e.deleted_at is null
+  ),
+  a as (select * from ev where recorded_at <= p_at order by recorded_at desc, created_at desc limit 1),
+  b as (select * from ev where recorded_at > p_at order by recorded_at, created_at limit 1)
+  select case
+           when a.life is null then null
+           when b.life is null or b.recorded_at = a.recorded_at then a.life
+           else a.life + (b.life - a.life) * extract(epoch from p_at - a.recorded_at)
+                                          / extract(epoch from b.recorded_at - a.recorded_at)
+         end
+  from (select 1) one left join a on true left join b on true
+$$;
+
+-- Meter run between two moments (lifetime units). Before a machine's first
+-- reading nothing is counted.
+create or replace function app.usage_between(p_vehicle_id uuid, p_from timestamptz, p_to timestamptz)
+returns numeric
+language sql stable
+set search_path = ''
+as $$
+  select round(greatest(0,
+           coalesce(app.lifetime_meter_interp(p_vehicle_id, least(p_to, now())), 0)
+         - coalesce(app.lifetime_meter_interp(p_vehicle_id, p_from),
+                    (select app.lifetime_meter_at(p_vehicle_id, min(e.recorded_at)) from public.meter_events e
+                      where e.vehicle_id = p_vehicle_id and e.deleted_at is null
+                        and e.recorded_at >= p_from and e.recorded_at < p_to),
+                    app.lifetime_meter_interp(p_vehicle_id, least(p_to, now())), 0)))
+$$;
+
+-- ---------------------------------------------------------------- year on year
+create or replace function public.report_yearly(p_years int default 10)
+returns jsonb
+language sql stable
+set search_path = public
+as $$
+  with tz as (select timezone from companies where id = app.current_company_id()),
+  yrs as (
+    select generate_series(
+      greatest(extract(year from now())::int - least(p_years, 30) + 1,
+               coalesce((select extract(year from min(x))::int from (
+                  select min(incurred_at) x from tyre_costs where deleted_at is null
+                  union all select min(inspected_at) from inspections where deleted_at is null
+                  union all select min(mounted_at) from fitment_history where deleted_at is null) m), extract(year from now())::int)),
+      extract(year from now())::int) as y
+  ),
+  b as (
+    select y,
+           (make_date(y, 1, 1)::timestamp at time zone (select timezone from tz)) as t0,
+           (make_date(y + 1, 1, 1)::timestamp at time zone (select timezone from tz)) as t1
+    from yrs
+  )
+  select coalesce(jsonb_agg(jsonb_build_object(
+    'year', b.y,
+    'tyres_bought', (select count(*) from tyre_costs c where c.deleted_at is null and c.cost_type = 'purchase'
+                       and c.incurred_at >= b.t0 and c.incurred_at < b.t1),
+    'spend_purchase', (select coalesce(sum(amount), 0) from tyre_costs c where c.deleted_at is null and c.cost_type = 'purchase'
+                         and c.incurred_at >= b.t0 and c.incurred_at < b.t1),
+    'spend_retread', (select coalesce(sum(amount), 0) from tyre_costs c where c.deleted_at is null and c.cost_type = 'retread'
+                        and c.incurred_at >= b.t0 and c.incurred_at < b.t1),
+    'spend_repair', (select coalesce(sum(amount), 0) from tyre_costs c where c.deleted_at is null and c.cost_type in ('repair', 'inspection_fee')
+                       and c.incurred_at >= b.t0 and c.incurred_at < b.t1),
+    'tyres_scrapped', (select count(*) from tyres t where t.deleted_at is null and t.status = 'scrapped'
+                         and t.scrapped_at >= b.t0 and t.scrapped_at < b.t1),
+    'avg_hours_at_scrap', (select round(avg(s.hrs_run)) from v_tyre_summary s where s.status = 'scrapped' and s.deleted_at is null
+                             and s.hrs_run > 0 and exists (select 1 from tyres t where t.id = s.id and t.scrapped_at >= b.t0 and t.scrapped_at < b.t1)),
+    'machine_hours', (select coalesce(sum(app.usage_between(v.id, b.t0, b.t1)), 0) from vehicles v
+                      where v.deleted_at is null and v.meter_unit = 'hrs'),
+    'machine_km', (select coalesce(sum(app.usage_between(v.id, b.t0, b.t1)), 0) from vehicles v
+                   where v.deleted_at is null and v.meter_unit = 'km'),
+    'inspections', (select count(*) from inspections i where i.deleted_at is null and i.inspected_at >= b.t0 and i.inspected_at < b.t1),
+    'red_findings', (select count(*) from inspection_readings r join inspections i on i.id = r.inspection_id
+                       where r.deleted_at is null and i.deleted_at is null and r.severity = 'red'
+                         and i.inspected_at >= b.t0 and i.inspected_at < b.t1),
+    'currency', (select currency from companies where id = app.current_company_id())
+  ) order by b.y), '[]'::jsonb)
+  from b
+$$;
+
+-- Scrap report: use the exact scrap date.
+create or replace function public.report_scrap(p_from date default null, p_to date default null)
+returns jsonb language sql stable set search_path = public as $$
+  select coalesce(jsonb_agg(jsonb_build_object(
+           'tyre_id', t.id, 'serial_no', t.serial_no, 'brand', t.brand, 'pattern', t.pattern, 'size', t.size,
+           'casing_life', t.casing_life, 'scrap_reason', t.scrap_reason,
+           'scrapped_at', tt.scrapped_at, 'fleet_number', v.fleet_number, 'position_code', f.position_code,
+           'original_tread_mm', t.original_tread_mm, 'last_tread', t.last_tread,
+           'hrs_run', t.hrs_run, 'km_run', t.km_run, 'total_cost', t.total_cost, 'currency', t.currency,
+           'cost_per_hour', t.cost_per_hour, 'cost_per_km', t.cost_per_km)
+         order by tt.scrapped_at desc nulls last), '[]'::jsonb)
+  from v_tyre_summary t
+  join tyres tt on tt.id = t.id
+  left join lateral (select * from fitment_history f where f.tyre_id = t.id and f.removal_action = 'scrap'
+                     and f.deleted_at is null order by f.removed_at desc limit 1) f on true
+  left join vehicles v on v.id = f.vehicle_id
+  where t.status = 'scrapped' and t.deleted_at is null
+    and (p_from is null or tt.scrapped_at >= p_from) and (p_to is null or tt.scrapped_at < p_to + 1)
+$$;
+
+-- ---------------------------------------------------------------- history import
+-- Adds kinds: meter, costs, fitments, readings (all may be back-dated).
+-- Numbers are canonical: tread in mm, pressure in kPa (the app converts on upload).
+create or replace function public.bulk_import(p_kind text, p_rows jsonb, p_commit boolean default false)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  r jsonb;
+  i int := 0;
+  results jsonb := '[]'::jsonb;
+  ok_count int := 0;
+  v_site uuid;
+  v_err text;
+  v_vehicle vehicles;
+  v_tyre tyres;
+  v_rim uuid;
+  v_at timestamptz;
+  v_off timestamptz;
+  v_insp uuid;
+  v_size text;
+begin
+  if p_kind not in ('vehicles', 'tyres', 'rims', 'meter', 'costs', 'fitments', 'readings') then
+    raise exception 'Unknown import type %', p_kind using errcode = '22023';
+  end if;
+  if not app.has_role('admin', 'manager', 'supervisor') then
+    raise exception 'Only a supervisor or manager can import' using errcode = '42501';
+  end if;
+  if p_kind = 'costs' and not app.has_role('admin', 'manager') then
+    raise exception 'Only a manager can import costs' using errcode = '42501';
+  end if;
+  if jsonb_array_length(p_rows) > 5000 then
+    raise exception 'Import at most 5000 rows at a time' using errcode = '22023';
+  end if;
+
+  begin
+    for r in select * from jsonb_array_elements(p_rows) loop
+      i := i + 1;
+      v_err := null;
+      v_site := null;
+      v_vehicle := null;
+      v_tyre := null;
+      if nullif(r ->> 'site', '') is not null then
+        select id into v_site from sites
+         where deleted_at is null and (upper(name) = upper(r ->> 'site') or upper(location_code) = upper(r ->> 'site'))
+         limit 1;
+        if v_site is null then v_err := 'Unknown site "' || (r ->> 'site') || '"'; end if;
+      end if;
+      if v_err is null and p_kind in ('meter', 'fitments', 'readings') then
+        select * into v_vehicle from vehicles where deleted_at is null and upper(fleet_number) = upper(trim(r ->> 'fleet_number'));
+        if v_vehicle.id is null then v_err := 'Unknown machine "' || coalesce(r ->> 'fleet_number', '') || '"'; end if;
+      end if;
+      if v_err is null and (p_kind in ('costs', 'fitments') or (p_kind = 'readings' and nullif(r ->> 'serial_no', '') is not null)) then
+        select * into v_tyre from tyres where deleted_at is null and upper(serial_no) = upper(trim(r ->> 'serial_no'));
+        if v_tyre.id is null then v_err := 'Unknown tyre serial "' || coalesce(r ->> 'serial_no', '') || '"'; end if;
+      end if;
+
+      if v_err is null then
+        begin
+          if p_kind = 'vehicles' then
+            if v_site is null then raise exception 'Site is required'; end if;
+            insert into vehicles (site_id, fleet_number, machine_type, axle_config, current_meter, meter_unit, inspection_interval_days)
+            values (v_site, r ->> 'fleet_number', coalesce(nullif(r ->> 'machine_type', ''), 'Machine'), r -> 'axle_config',
+                    coalesce((r ->> 'current_meter')::numeric, 0), coalesce(nullif(r ->> 'meter_unit', ''), 'hrs'),
+                    coalesce((r ->> 'inspection_interval_days')::int, 7));
+
+          elsif p_kind = 'tyres' then
+            perform set_config('app.purchased_at', coalesce(nullif(r ->> 'purchased_at', '')::date::text || ' 12:00', ''), true);
+            insert into tyres (serial_no, brand, pattern, size, compound, purchase_cost, original_tread_mm, site_id,
+                               retread_count, casing_life)
+            values (upper(r ->> 'serial_no'), r ->> 'brand', nullif(r ->> 'pattern', ''), r ->> 'size',
+                    nullif(r ->> 'compound', ''), (r ->> 'purchase_cost')::numeric, (r ->> 'original_tread_mm')::numeric, v_site,
+                    coalesce((r ->> 'retread_count')::int, 0),
+                    case when coalesce((r ->> 'retread_count')::int, 0) = 0 then 'new'
+                         else 'retread_' || (r ->> 'retread_count')::int end);
+            perform set_config('app.purchased_at', '', true);
+
+          elsif p_kind = 'rims' then
+            insert into rims (serial_no, size, site_id, last_crack_test_date, next_crack_test_due)
+            values (upper(r ->> 'serial_no'), r ->> 'size', v_site,
+                    (r ->> 'last_crack_test_date')::date, (r ->> 'next_crack_test_due')::date);
+
+          elsif p_kind = 'meter' then
+            v_at := (r ->> 'date')::date + interval '12 hours';
+            insert into meter_events (vehicle_id, event_type, new_meter, recorded_at, notes)
+            values (v_vehicle.id, 'reading', (r ->> 'meter_reading')::numeric, v_at, coalesce(nullif(r ->> 'notes', ''), 'Imported'));
+
+          elsif p_kind = 'costs' then
+            insert into tyre_costs (tyre_id, cost_type, amount, incurred_at, vendor, notes)
+            values (v_tyre.id, coalesce(nullif(r ->> 'cost_type', ''), 'repair'), (r ->> 'amount')::numeric,
+                    (r ->> 'date')::date + interval '12 hours', nullif(r ->> 'vendor', ''), nullif(r ->> 'notes', ''));
+
+          elsif p_kind = 'fitments' then
+            v_at := (r ->> 'mounted_at')::date + interval '12 hours';
+            v_off := nullif(r ->> 'removed_at', '')::date + interval '12 hours';
+            v_rim := null;
+            if nullif(r ->> 'rim_serial', '') is not null then
+              select id into v_rim from rims where deleted_at is null and upper(serial_no) = upper(trim(r ->> 'rim_serial'));
+              if v_rim is null then raise exception 'Unknown rim serial "%"', r ->> 'rim_serial'; end if;
+            end if;
+            insert into fitment_history (vehicle_id, position_code, tyre_id, rim_id, mounted_at, mounted_meter,
+                                         removed_at, removed_meter, removal_action, removal_reason, action_type)
+            values (v_vehicle.id, upper(trim(r ->> 'position_code')), v_tyre.id, v_rim, v_at,
+                    coalesce(app.lifetime_from(v_vehicle.id, v_at, nullif(r ->> 'mounted_meter', '')::numeric), 0),
+                    v_off,
+                    case when v_off is not null then
+                      coalesce(app.lifetime_from(v_vehicle.id, v_off, nullif(r ->> 'removed_meter', '')::numeric), 0) end,
+                    case when v_off is not null then coalesce(nullif(r ->> 'removal_action', ''), 'pull_to_stock') end,
+                    nullif(r ->> 'removal_reason', ''), 'fit');
+
+          else -- readings: one inspection per machine per date
+            v_at := (r ->> 'date')::date + interval '12 hours';
+            select id into v_insp from inspections
+             where vehicle_id = v_vehicle.id and inspected_at = v_at and deleted_at is null limit 1;
+            if v_insp is null then
+              insert into inspections (vehicle_id, inspected_at, meter_reading, client_uuid, notes)
+              values (v_vehicle.id, v_at, nullif(r ->> 'meter_reading', '')::numeric, gen_random_uuid(), 'Imported')
+              returning id into v_insp;
+            end if;
+            v_size := coalesce(v_tyre.size, (
+              select t.size from fitment_history f join tyres t on t.id = f.tyre_id
+               where f.vehicle_id = v_vehicle.id and f.position_code = upper(trim(r ->> 'position_code')) and f.deleted_at is null
+                 and f.mounted_at <= v_at and (f.removed_at is null or f.removed_at > v_at)
+               order by f.mounted_at desc limit 1));
+            insert into inspection_readings (inspection_id, position_code, tyre_id, tread_inner, tread_center, tread_outer,
+                                             pressure_reading, pressure_type, damage_code, severity, notes)
+            values (v_insp, upper(trim(r ->> 'position_code')), v_tyre.id,
+                    nullif(r ->> 'tread_inner_mm', '')::numeric, nullif(r ->> 'tread_center_mm', '')::numeric, nullif(r ->> 'tread_outer_mm', '')::numeric,
+                    nullif(r ->> 'pressure_kpa', '')::numeric, coalesce(nullif(lower(r ->> 'pressure_type'), ''), 'cold'),
+                    nullif(lower(r ->> 'damage_code'), ''),
+                    app.evaluate_severity(v_size, nullif(r ->> 'tread_inner_mm', '')::numeric, nullif(r ->> 'tread_center_mm', '')::numeric,
+                                          nullif(r ->> 'tread_outer_mm', '')::numeric, nullif(r ->> 'pressure_kpa', '')::numeric,
+                                          coalesce(nullif(lower(r ->> 'pressure_type'), ''), 'cold'), nullif(lower(r ->> 'damage_code'), '')),
+                    nullif(r ->> 'notes', ''));
+          end if;
+          ok_count := ok_count + 1;
+        exception when others then
+          v_err := case
+            when sqlstate = '23505' then 'Already exists (duplicate serial / fleet number / overlapping fitment)'
+            when sqlstate = '23502' then 'Missing required value: ' || coalesce(
+              substring(sqlerrm from 'column "([^"]+)"'), sqlerrm)
+            when sqlstate = '23514' then 'Invalid value (' || coalesce(substring(sqlerrm from 'constraint "([^"]+)"'), sqlerrm) || ')'
+            when sqlstate in ('22P02', '22007', '22008') then 'Invalid number or date'
+            else sqlerrm end;
+        end;
+      end if;
+      results := results || jsonb_build_array(jsonb_build_object('row', i, 'ok', v_err is null, 'error', v_err));
+    end loop;
+
+    if not p_commit or ok_count < i then
+      raise exception using errcode = 'P0001', message = 'IMPORT_ROLLBACK';
+    end if;
+  exception when others then
+    if sqlerrm <> 'IMPORT_ROLLBACK' then raise; end if;
+    return jsonb_build_object('committed', false, 'ok', ok_count, 'total', i, 'rows', results);
+  end;
+  return jsonb_build_object('committed', true, 'ok', ok_count, 'total', i, 'rows', results);
+end;
+$$;
+
+-- ---------------------------------------------------------------- indexes for years of data
+create index if not exists tyre_costs_company_date_idx on public.tyre_costs (company_id, incurred_at) where deleted_at is null;
+create index if not exists inspections_company_date_idx on public.inspections (company_id, inspected_at) where deleted_at is null;
+create index if not exists inspection_readings_inspection_idx on public.inspection_readings (inspection_id) where deleted_at is null;
+create index if not exists fitment_rim_open_idx on public.fitment_history (rim_id) where removed_at is null and deleted_at is null;
+create index if not exists tyres_scrapped_idx on public.tyres (company_id, scrapped_at) where status = 'scrapped' and deleted_at is null;
+
+-- ---------------------------------------------------------------- grants
+do $$
+declare f text;
+begin
+  foreach f in array array[
+    'public.fit_tyre(jsonb)', 'public.remove_tyre(jsonb)', 'public.vehicle_history(uuid, timestamptz, int)',
+    'public.report_yearly(int)', 'public.report_scrap(date, date)', 'public.bulk_import(text, jsonb, boolean)',
+    'public.save_tyre(jsonb)'] loop
+    execute format('revoke execute on function %s from public, anon', f);
+    execute format('grant execute on function %s to authenticated', f);
+  end loop;
+end $$;
+
+-- ---------------------------------------------------------------- back-dated inspections
+-- An inspection typed in later (paper sheet) only moves the meter when it is
+-- the newest meter information for the machine.
+create or replace function app.apply_inspection(p_client_uuid uuid, p jsonb)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  v vehicles := app.assert_my_vehicle((p ->> 'vehicle_id')::uuid);
+  v_id uuid;
+  v_meter numeric := (p ->> 'meter_reading')::numeric;
+  v_at timestamptz := coalesce((p ->> 'inspected_at')::timestamptz, now());
+  r jsonb;
+begin
+  if v_at > now() + interval '1 hour' then
+    raise exception 'The inspection date cannot be in the future' using errcode = '22023';
+  end if;
+  if v_meter is not null and v_meter > v.current_meter
+     and v_at >= coalesce((select max(recorded_at) from meter_events where vehicle_id = v.id and deleted_at is null), '-infinity') then
+    insert into meter_events (vehicle_id, event_type, new_meter, recorded_at, notes)
+    values (v.id, 'reading', v_meter, v_at, 'From inspection');
+  end if;
+
+  insert into inspections (vehicle_id, fitter_id, inspected_at, meter_reading, client_uuid, notes)
+  values (v.id, auth.uid(), v_at, v_meter, p_client_uuid, p ->> 'notes')
+  returning id into v_id;
+
+  for r in select * from jsonb_array_elements(coalesce(p -> 'readings', '[]'::jsonb)) loop
+    insert into inspection_readings (
+      id, inspection_id, position_code, tyre_id, tread_inner, tread_center, tread_outer,
+      pressure_reading, pressure_type, damage_code, severity, photo_url, notes)
+    values (
+      coalesce((r ->> 'id')::uuid, gen_random_uuid()), v_id, r ->> 'position_code', (r ->> 'tyre_id')::uuid,
+      (r ->> 'tread_inner')::numeric, (r ->> 'tread_center')::numeric, (r ->> 'tread_outer')::numeric,
+      (r ->> 'pressure_reading')::numeric, coalesce(r ->> 'pressure_type', 'cold'), nullif(r ->> 'damage_code', ''),
+      coalesce(r ->> 'severity', 'green'), r ->> 'photo_url', r ->> 'notes');
+  end loop;
+
+  return jsonb_build_object('inspection_id', v_id,
+                            'conflict_flag', (select conflict_flag from inspections where id = v_id));
+end;
+$$;
 
 ;
 -- =============================================================================
