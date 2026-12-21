@@ -1,4 +1,4 @@
-:HL["/otr-tyre-demo/_next/static/chunks/1n-qh8iydwcjh.css","style"]
+:HL["/otr-tyre-demo/_next/static/chunks/0_rw26zh625yk.css","style"]
 2:[["children",{"s":"__PAGE__","h":160}]]
 1:[["children",{"s":"/_not-found","h":96,"c":"$Q2"}]]
-0:{"b":"mTNrheOC0Y6kvweShiryU","t":{"t":{"s":"","h":80,"c":"$Q1"}}}
+0:{"b":"qpMQQmi7slfS1rVA17mnU","t":{"t":{"s":"","h":80,"c":"$Q1"}}}

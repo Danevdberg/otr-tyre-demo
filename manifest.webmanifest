@@ -6,8 +6,8 @@
   "scope": "/otr-tyre-demo/",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#f9fafb",
-  "theme_color": "#111827",
+  "background_color": "#f6f4f0",
+  "theme_color": "#211e1a",
   "icons": [
     {
       "src": "/otr-tyre-demo/icons/icon-192.png",

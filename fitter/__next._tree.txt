@@ -1,5 +1,5 @@
-:HL["/otr-tyre-demo/_next/static/chunks/1n-qh8iydwcjh.css","style"]
+:HL["/otr-tyre-demo/_next/static/chunks/0_rw26zh625yk.css","style"]
 :HL["/otr-tyre-demo/_next/static/media/d8aeca813a9ab546-s.p.18rizl4rsrl42.woff2","font",{"crossOrigin":"","type":"font/woff2"}]
 2:[["children",{"s":"__PAGE__","h":160}]]
 1:[["children",{"s":"fitter","h":96,"c":"$Q2"}]]
-0:{"b":"mTNrheOC0Y6kvweShiryU","t":{"t":{"s":"","h":80,"c":"$Q1"}}}
+0:{"b":"qpMQQmi7slfS1rVA17mnU","t":{"t":{"s":"","h":80,"c":"$Q1"}}}
