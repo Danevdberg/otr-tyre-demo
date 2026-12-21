@@ -3639,6 +3639,181 @@ begin
 end $$;
 
 ;
+-- 20261221000011_feedback.sql
+-- =============================================================================
+-- OTR Tyre & Rim Platform — Migration 0011: in-app feedback (trials and beyond)
+--   * anyone signed in can send feedback from any screen; fitters' feedback
+--     goes through the offline queue (sync_push kind 'feedback')
+--   * the company's admins and managers read it in Settings → Feedback
+--   * Bralune reads every company's feedback in app.feedback_inbox (Studio / SQL)
+-- Writes only through the functions below (RLS allows reads to admin/manager).
+-- Idempotent: safe to run more than once.
+-- =============================================================================
+
+create table if not exists public.feedback (
+  id          uuid primary key default gen_random_uuid(),
+  company_id  uuid not null default app.current_company_id() references public.companies (id),
+  kind        text not null default 'idea' check (kind in ('problem', 'idea', 'praise', 'question')),
+  message     text not null check (length(trim(message)) between 1 and 4000),
+  page        text,
+  device      text,
+  created_by  uuid references public.profiles (id),
+  created_at  timestamptz not null default now(),
+  updated_at  timestamptz not null default now(),
+  deleted_at  timestamptz
+);
+
+create index if not exists feedback_company_idx on public.feedback (company_id, created_at desc) where deleted_at is null;
+
+alter table public.feedback enable row level security;
+drop policy if exists tenant_read on public.feedback;
+create policy tenant_read on public.feedback for select to authenticated
+  using (company_id = (select app.current_company_id()) and deleted_at is null and (select app.has_role('admin', 'manager')));
+grant select on public.feedback to authenticated;
+revoke all on public.feedback from anon;
+
+drop trigger if exists trg_feedback_updated_at on public.feedback;
+create trigger trg_feedback_updated_at before update on public.feedback
+  for each row execute function app.set_updated_at();
+drop trigger if exists trg_feedback_created_by on public.feedback;
+create trigger trg_feedback_created_by before insert or update on public.feedback
+  for each row execute function app.set_created_by();
+drop trigger if exists trg_feedback_no_hard_delete on public.feedback;
+create trigger trg_feedback_no_hard_delete before delete on public.feedback
+  for each row execute function app.prevent_hard_delete();
+
+-- ---------------------------------------------------------------- write
+create or replace function app.insert_feedback(p jsonb, p_id uuid default null)
+returns jsonb
+language plpgsql security definer
+set search_path = ''
+as $$
+declare
+  v_company uuid := app.current_company_id();
+  v_kind text := coalesce(nullif(p ->> 'kind', ''), 'idea');
+  v_id uuid;
+begin
+  if v_company is null then
+    raise exception 'Not signed in to a company' using errcode = '42501';
+  end if;
+  if nullif(trim(p ->> 'message'), '') is null then
+    raise exception 'Write a few words first' using errcode = '22023';
+  end if;
+  if v_kind not in ('problem', 'idea', 'praise', 'question') then
+    v_kind := 'idea';
+  end if;
+  insert into public.feedback (id, company_id, kind, message, page, device, created_by, created_at)
+  values (coalesce(p_id, gen_random_uuid()), v_company, v_kind, left(trim(p ->> 'message'), 4000),
+          left(nullif(p ->> 'page', ''), 300), left(nullif(p ->> 'device', ''), 300), auth.uid(),
+          -- Queued offline feedback keeps the time it was written (never in the future).
+          least(coalesce(nullif(p ->> 'written_at', '')::timestamptz, now()), now()))
+  returning id into v_id;
+  return jsonb_build_object('feedback_id', v_id);
+end;
+$$;
+
+-- From the field (via sync_push, idempotent by client uuid). Any role.
+create or replace function app.apply_feedback(p_client_uuid uuid, p jsonb)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+begin
+  return app.insert_feedback(p, p_client_uuid);
+end;
+$$;
+
+-- Online, from any screen. Any role.
+create or replace function public.send_feedback(p jsonb)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+begin
+  return app.insert_feedback(p);
+end;
+$$;
+
+-- ---------------------------------------------------------------- read
+create or replace function public.list_feedback()
+returns jsonb
+language plpgsql stable
+set search_path = public
+as $$
+begin
+  if not app.has_role('admin', 'manager') then
+    raise exception 'Only an admin or manager can read feedback' using errcode = '42501';
+  end if;
+  return (
+    select coalesce(jsonb_agg(jsonb_build_object(
+             'id', f.id, 'kind', f.kind, 'message', f.message, 'page', f.page, 'device', f.device,
+             'created_at', f.created_at, 'created_by_name', p.full_name, 'created_by_role', p.role)
+           order by f.created_at desc), '[]'::jsonb)
+    from feedback f
+    left join profiles p on p.id = f.created_by
+    where f.deleted_at is null
+  );
+end;
+$$;
+
+-- Every company's feedback in one place, for the platform owner (service role / Studio only).
+create or replace view app.feedback_inbox as
+  select f.created_at, c.name as company, p.full_name as person, p.role, f.kind, f.message, f.page, f.device, f.id
+  from public.feedback f
+  join public.companies c on c.id = f.company_id
+  left join public.profiles p on p.id = f.created_by
+  where f.deleted_at is null
+  order by f.created_at desc;
+revoke all on app.feedback_inbox from public;
+
+-- ---------------------------------------------------------------- sync_push: + 'feedback'
+create or replace function public.sync_push(p_kind text, p_client_uuid uuid, p_payload jsonb)
+returns jsonb
+language plpgsql
+set search_path = public
+as $$
+declare
+  v_prev jsonb;
+  v_result jsonb;
+begin
+  if app.current_company_id() is null then
+    raise exception 'Not signed in to a company' using errcode = '42501';
+  end if;
+  select result into v_prev from sync_mutations
+   where company_id = app.current_company_id() and client_uuid = p_client_uuid;
+  if found then
+    return coalesce(v_prev, '{}'::jsonb) || '{"duplicate": true}'::jsonb;
+  end if;
+
+  v_result := case p_kind
+    when 'inspection' then app.apply_inspection(p_client_uuid, p_payload)
+    when 'meter'      then app.apply_meter(p_payload)
+    when 'swap_tyre'  then app.apply_swap_tyre(p_payload)
+    when 'rotate'     then app.apply_rotate(p_payload)
+    when 'report'     then app.apply_report(p_client_uuid, p_payload)
+    when 'feedback'   then app.apply_feedback(p_client_uuid, p_payload)
+  end;
+  if v_result is null then
+    raise exception 'Unknown upload type %', p_kind using errcode = '22023';
+  end if;
+
+  insert into sync_mutations (client_uuid, kind, result) values (p_client_uuid, p_kind, v_result);
+  return v_result;
+end;
+$$;
+
+-- ---------------------------------------------------------------- grants
+do $$
+declare f text;
+begin
+  foreach f in array array[
+    'public.send_feedback(jsonb)', 'public.list_feedback()', 'public.sync_push(text, uuid, jsonb)'] loop
+    execute format('revoke execute on function %s from public, anon', f);
+    execute format('grant execute on function %s to authenticated', f);
+  end loop;
+end $$;
+
+;
 -- =============================================================================
 -- OTR Tyre & Rim Platform — demo seed (local development only)
 --
